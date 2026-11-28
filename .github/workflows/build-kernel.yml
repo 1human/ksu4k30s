@@ -144,9 +144,33 @@ jobs:
         run: |
           set -euo pipefail
           cd kernel
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc --all)" Image
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc --all)" Image 2>&1 | tee build.log
           ls -l out/arch/arm64/boot/Image
           cat out/include/generated/utsrelease.h 2>/dev/null || true
+
+      - name: 显示编译错误（失败时）
+        if: failure()
+        run: |
+          if [ -f kernel/build.log ]; then
+            echo "==== 所有报错行 ===="
+            grep -nE 'error:|Error [0-9]|undefined reference|fatal error|No such file' kernel/build.log | tail -n 100 || true
+            echo "==== 最后一个 error 前后上下文 ===="
+            ln=$(grep -nE 'error:' kernel/build.log | tail -n1 | cut -d: -f1)
+            if [ -n "$ln" ]; then
+              start=$((ln-15)); [ "$start" -lt 1 ] && start=1
+              sed -n "${start},$((ln+10))p" kernel/build.log
+            fi
+          else
+            echo "没有找到 build.log（可能是配置阶段失败）"
+          fi
+
+      - name: 上传编译日志（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: kernel/build.log
+          if-no-files-found: ignore
 
       - name: 打包 AnyKernel3
         run: |
