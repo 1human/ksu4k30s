@@ -84,11 +84,15 @@ jobs:
           tar -zxf /tmp/clang.tar.gz -C "$HOME/zyc-clang"
           echo "---- 解压后上层结构 ----"
           ls -la "$HOME/zyc-clang"
-          # 不依赖固定的压缩包层级，自动定位 bin/clang
-          CLANG_BIN="$(find "$HOME/zyc-clang" -maxdepth 4 -type f -path '*/bin/clang' | head -n1)"
-          if [ -z "$CLANG_BIN" ]; then
-            echo "未找到 bin/clang，列出目录树用于排查："
-            find "$HOME/zyc-clang" -maxdepth 3 | head -60
+          # 自动定位 bin/clang（兼容普通文件或符号链接；用 -print -quit 避免管道 SIGPIPE）
+          CLANG_BIN="$HOME/zyc-clang/bin/clang"
+          if [ ! -e "$CLANG_BIN" ]; then
+            CLANG_BIN="$(find "$HOME/zyc-clang" -maxdepth 4 -path '*/bin/clang' -print -quit)"
+          fi
+          if [ -z "$CLANG_BIN" ] || [ ! -e "$CLANG_BIN" ]; then
+            echo "未找到 bin/clang，列出目录结构用于排查："
+            ls -la "$HOME/zyc-clang" || true
+            ls -la "$HOME/zyc-clang/bin" 2>/dev/null || true
             exit 1
           fi
           chmod +x "$CLANG_BIN" || true
