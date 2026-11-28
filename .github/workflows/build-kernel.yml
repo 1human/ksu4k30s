@@ -1,0 +1,154 @@
+name: Build apollo Kernel (LineageOS 24.0 + ReSukiSU)
+
+# 从官方 LineageOS/android_kernel_xiaomi_sm8250 @ lineage-24.0 源码编译，
+# 仅集成 ReSukiSU，不做任何版本伪装/第三方魔改。
+# 产出可直接在 Recovery 刷入的 AnyKernel3 卡刷包。
+
+on:
+  workflow_dispatch:
+    inputs:
+      los_branch:
+        description: "LineageOS 内核分支"
+        type: string
+        default: "lineage-24.0"
+      resukisu_branch:
+        description: "ReSukiSU 分支"
+        type: string
+        default: "main"
+      enable_susfs:
+        description: "额外启用 SUSFS 隐藏（默认关，保持“只加 ReSukiSU”最小改动）"
+        type: boolean
+        default: false
+      safe_mode:
+        description: "兼容模式：关闭 LTO/CFI 等易导致 clang16 编译失败的特性（推荐开）"
+        type: boolean
+        default: true
+
+concurrency:
+  group: apollo-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      CROSS_COMPILE: aarch64-linux-gnu-
+      CROSS_COMPILE_ARM32: arm-linux-gnueabi-
+      KBUILD_BUILD_USER: ci
+      KBUILD_BUILD_HOST: github-actions
+
+    steps:
+      - name: Checkout 本仓库
+        uses: actions/checkout@v4
+
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /usr/local/.ghcup /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean
+          df -h /
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl dwarves flex git \
+            libelf-dev libssl-dev lz4 lzop rsync unzip zip jq \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi \
+            device-tree-compiler
+
+      - name: 安装 ZyC-Clang 16
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 优先找 16.0.6 的发布，找不到再回退到最新
+          URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/ZyCromerZ/Clang/releases?per_page=100" \
+            | jq -r '[.[] | select(.tag_name|test("16\\.0\\.6")) | .assets[] | select(.name|test("Clang-16.*\\.tar\\.gz$")) | .browser_download_url][0] // empty')
+          if [ -z "$URL" ]; then
+            URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/ZyCromerZ/Clang/releases/latest" \
+              | jq -r '[.assets[] | select(.name|test("Clang-.*\\.tar\\.gz$")) | .browser_download_url][0] // empty')
+          fi
+          echo "Clang 下载地址: $URL"
+          [ -n "$URL" ] || { echo "找不到可用的 ZyC-Clang 下载地址"; exit 1; }
+          mkdir -p "$HOME/zyc-clang"
+          curl -L --retry 3 -o /tmp/clang.tar.gz "$URL"
+          tar -zxf /tmp/clang.tar.gz -C "$HOME/zyc-clang" --strip-components=1
+          "$HOME/zyc-clang/bin/clang" --version
+          echo "$HOME/zyc-clang/bin" >> "$GITHUB_PATH"
+
+      - name: 拉取 LineageOS 官方内核源码
+        run: |
+          git clone --depth=1 -b "${{ inputs.los_branch }}" \
+            https://github.com/LineageOS/android_kernel_xiaomi_sm8250.git kernel
+          cd kernel
+          git log -1 --oneline
+
+      - name: 集成 ReSukiSU
+        run: |
+          set -euo pipefail
+          curl -LSsf -o /tmp/resukisu-setup.sh \
+            "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/${{ inputs.resukisu_branch }}/kernel/setup.sh"
+          cd kernel
+          bash /tmp/resukisu-setup.sh
+          echo "---- ReSukiSU 集成结果 ----"
+          ls -d KernelSU 2>/dev/null || ls -d drivers/kernelsu 2>/dev/null || true
+
+      - name: 生成内核配置（kona-perf + debugfs + sm8250-common 三段合并）
+        run: |
+          set -euo pipefail
+          cd kernel
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 vendor/kona-perf_defconfig
+          ./scripts/kconfig/merge_config.sh -m -O out out/.config \
+            arch/arm64/configs/vendor/debugfs.config \
+            arch/arm64/configs/vendor/xiaomi/sm8250-common.config
+          # 集成 KernelSU 相关符号
+          ./scripts/config --file out/.config -e KSU -e THREAD_INFO_IN_TASK
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            ./scripts/config --file out/.config -e KSU_SUSFS
+          fi
+          # 兼容模式：4.19 的旧式 CFI/LTO 在 clang16 下常编不过，改用 LTO_NONE（不影响启动/功能）
+          if [ "${{ inputs.safe_mode }}" = "true" ]; then
+            ./scripts/config --file out/.config -e LTO_NONE -d LTO_CLANG -d CFI_CLANG -d SHADOW_CALL_STACK
+          fi
+          # 关闭 warnings-as-errors，降低首次构建失败率（不影响功能）
+          ./scripts/config --file out/.config -d CC_WERROR || true
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          echo "---- 关键配置校验（应全部为 y）----"
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|EROFS_FS|BUILD_ARM64_DT_OVERLAY|REGULATOR_QCOM_RPMH)=' out/.config || true
+
+      - name: 编译内核 Image
+        run: |
+          set -euo pipefail
+          cd kernel
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc --all)" Image
+          ls -l out/arch/arm64/boot/Image
+          cat out/include/generated/utsrelease.h 2>/dev/null || true
+
+      - name: 打包 AnyKernel3
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cp anykernel.sh ak3/anykernel.sh
+          # 清掉 AK3 模板里的占位内核文件，只保留我们编译的 Image
+          rm -f ak3/Image ak3/Image.gz ak3/Image.lz4 ak3/Image.gz-dtb \
+                ak3/zImage ak3/zImage-dtb ak3/kernel 2>/dev/null || true
+          cp kernel/out/arch/arm64/boot/Image ak3/Image
+          mkdir -p dist
+          (cd ak3 && zip -r9 "../dist/apollo_LineageOS24_ReSukiSU_anykernel3.zip" . -x ".git/*")
+          ls -l dist
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: apollo-LineageOS24-ReSukiSU
+          path: dist/*.zip
+          if-no-files-found: error
