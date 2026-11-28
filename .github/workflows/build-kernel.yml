@@ -152,13 +152,13 @@ jobs:
         if: failure()
         run: |
           if [ -f kernel/build.log ]; then
-            echo "==== 所有报错行 ===="
-            grep -nE 'error:|Error [0-9]|undefined reference|fatal error|No such file' kernel/build.log | tail -n 100 || true
-            echo "==== 最后一个 error 前后上下文 ===="
-            ln=$(grep -nE 'error:' kernel/build.log | tail -n1 | cut -d: -f1)
+            echo "==== 失败/报错行 ===="
+            grep -nE 'Error [0-9]|error:|No rule|not found|recipe for target|undefined reference|fatal|modpost' kernel/build.log | tail -n 80 || true
+            echo "==== 第一个 Error 前 40 行（真正的错误通常在这）===="
+            ln=$(grep -nE 'Error [0-9]' kernel/build.log | head -n1 | cut -d: -f1)
             if [ -n "$ln" ]; then
-              start=$((ln-15)); [ "$start" -lt 1 ] && start=1
-              sed -n "${start},$((ln+10))p" kernel/build.log
+              start=$((ln-40)); [ "$start" -lt 1 ] && start=1
+              sed -n "${start},$((ln+2))p" kernel/build.log
             fi
           else
             echo "没有找到 build.log（可能是配置阶段失败）"
