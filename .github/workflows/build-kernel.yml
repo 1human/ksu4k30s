@@ -118,14 +118,20 @@ jobs:
           set -euo pipefail
           python3 patch_manual_hooks.py kernel
 
-      - name: 生成内核配置（kona-perf + debugfs + sm8250-common 三段合并）
+      - name: 生成内核配置（kona-perf + debugfs + sm8250-common + apollo 四段合并）
         run: |
           set -euo pipefail
           cd kernel
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 vendor/kona-perf_defconfig
+          # apollo.config 是 LineageOS 设备树 BoardConfig.mk 里
+          #   TARGET_KERNEL_CONFIG += vendor/xiaomi/apollo.config
+          # 指定的机型 fragment，必须合并，否则内核没有 CONFIG_MACH_XIAOMI_APOLLO，
+          # 解 dtb 时匹配不到 machine_desc，setup_arch 阶段直接 panic
+          # （现象：开机 logo 一闪而过 / 无限重启，所有外设也不工作）。
           ./scripts/kconfig/merge_config.sh -m -O out out/.config \
             arch/arm64/configs/vendor/debugfs.config \
-            arch/arm64/configs/vendor/xiaomi/sm8250-common.config
+            arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
+            arch/arm64/configs/vendor/xiaomi/apollo.config
           # 集成 BakaSU(ReSukiSU)：Manual Hook + 三个 AUTO(LSM) 钩子
           ./scripts/config --file out/.config -e KSU -e KSU_MANUAL_HOOK
           ./scripts/config --file out/.config -e KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
@@ -140,6 +146,27 @@ jobs:
           # 关闭 warnings-as-errors，降低首次构建失败率（不影响功能）
           ./scripts/config --file out/.config -d CC_WERROR || true
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          # 机型配置强校验：CONFIG_MACH_XIAOMI_APOLLO 缺失 = 必定 bootloop。
+          # 与其编 3 小时出一个刷不进系统的 Image，不如在这里直接失败。
+          fail=0
+          for k in MACH_XIAOMI_APOLLO MACH_XIAOMI_SM8250 MACH_XIAOMI \
+                   SPI_XIAOMI_TP TOUCHSCREEN_NT36xxx_HOSTDL_SPI \
+                   TOUCHSCREEN_XIAOMI_TOUCHFEATURE INPUT_FINGERPRINT \
+                   FINGERPRINT_FPC FINGERPRINT_GOODIX BQ2597X_CHARGE_PUMP \
+                   BATT_VERIFY_BY_DS28E16 TECHPACK_CAMERA_XIAOMI_CAS \
+                   INPUT_AW8697_HAPTIC US_PROXIMITY ONEWIRE_GPIO \
+                   PD_POLICY_MANAGER IIO_BUFFER_CB; do
+            if grep -qx "CONFIG_$k=y" out/.config; then
+              echo "  OK   CONFIG_$k=y"
+            else
+              echo "  MISS CONFIG_$k"
+              if [ "$k" = "MACH_XIAOMI_APOLLO" ]; then fail=1; fi
+            fi
+          done
+          if [ "$fail" != "0" ]; then
+            echo "!! CONFIG_MACH_XIAOMI_APOLLO 未生效，内核无法启动，终止编译"
+            exit 1
+          fi
           echo "---- 关键配置校验（应全部为 y）----"
           grep -E '^CONFIG_(KSU|KSU_MANUAL_HOOK|KSU_MANUAL_HOOK_AUTO_[A-Z_]+|KALLSYMS_ALL|EROFS_FS|BUILD_ARM64_DT_OVERLAY|REGULATOR_QCOM_RPMH)=' out/.config || true
 
