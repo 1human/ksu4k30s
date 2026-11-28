@@ -40,12 +40,20 @@ def idx(text, needle, start=0):
     return i
 
 
-def before(text, i, ins):
-    return text[:i] + ins + text[i:]
+def insert_block_before_line(text, needle, block, start=0):
+    """在包含 needle 的那一行之前插入 block。返回新文本。"""
+    i = idx(text, needle, start)
+    ls = text.rfind("\n", 0, i) + 1
+    return text[:ls] + block + text[ls:]
 
 
-def after(text, i, ins):
-    return text[:i] + ins + text[i:]
+def insert_block_after_line(text, needle, block, start=0):
+    """在包含 needle 的那一行之后插入 block。返回新文本。"""
+    i = idx(text, needle, start)
+    nl = text.find("\n", i)
+    if nl < 0:
+        nl = len(text) - 1
+    return text[: nl + 1] + block + text[nl + 1:]
 
 
 # --------------------------------------------------------------------------- #
@@ -55,7 +63,7 @@ p = os.path.join(ROOT, "fs/stat.c")
 s = read(p)
 
 EXTERN_STAT = (
-    "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
     "__attribute__((hot))\n"
     "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n"
     "\t\t\t\tint *flags);\n"
@@ -67,26 +75,26 @@ EXTERN_STAT = (
 )
 
 if "ksu_handle_stat" not in s:
-    s = before(s, idx(s, "SYSCALL_DEFINE4(newfstatat,"), EXTERN_STAT)
+    s = insert_block_before_line(s, "SYSCALL_DEFINE4(newfstatat,", EXTERN_STAT)
     print("[patch] fs/stat.c: extern 声明已插入")
 
 if "ksu_handle_stat(&dfd" not in s:
     i = idx(s, "SYSCALL_DEFINE4(newfstatat,")
-    j = idx(s, "error = vfs_fstatat(dfd, filename, &stat, flag)", i)
-    s = before(
+    s = insert_block_before_line(
         s,
-        j,
+        "error = vfs_fstatat(dfd, filename, &stat, flag)",
         "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n",
+        i,
     )
     print("[patch] fs/stat.c: newfstatat -> ksu_handle_stat")
 
 if "ksu_handle_newfstat_ret(&fd" not in s:
     i = idx(s, "SYSCALL_DEFINE2(newfstat,")
-    j = idx(s, "\treturn error;", i)
-    s = before(
+    s = insert_block_before_line(
         s,
-        j,
+        "return error;",
         "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n",
+        i,
     )
     print("[patch] fs/stat.c: newfstat -> ksu_handle_newfstat_ret")
 
@@ -94,12 +102,14 @@ write(p, s)
 
 # --------------------------------------------------------------------------- #
 # fs/exec.c
+# 注意：LineageOS 已 backport 新结构，真正逻辑在 __do_execve_file 里
+# （do_execveat_common 只是薄包装）。retval / out_ret 都在 __do_execve_file。
 # --------------------------------------------------------------------------- #
 p = os.path.join(ROOT, "fs/exec.c")
 s = read(p)
 
 EXTERN_EXEC = (
-    "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
     "__attribute__((hot))\n"
     "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
     "\t\t\t\tvoid *argv, void *envp, int *flags);\n"
@@ -109,28 +119,35 @@ EXTERN_EXEC = (
     "#endif\n\n"
 )
 
+EXEC_HDR = "static int __do_execve_file("
+
 if "ksu_handle_execveat" not in s:
-    s = before(s, idx(s, "static int do_execveat_common("), EXTERN_EXEC)
+    s = insert_block_before_line(s, EXEC_HDR, EXTERN_EXEC)
     print("[patch] fs/exec.c: extern 声明已插入")
 
 if "ksu_handle_execveat(&fd" not in s:
-    i = idx(s, "static int do_execveat_common(")
-    j = idx(s, "int retval;", i) + len("int retval;")
-    s = after(
-        s,
-        j,
-        "\n\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif",
-    )
-    print("[patch] fs/exec.c: do_execveat_common -> ksu_handle_execveat")
+    i = idx(s, EXEC_HDR)
+    if s.find("if (IS_ERR(filename))", i) >= 0:
+        s = insert_block_before_line(
+            s,
+            "if (IS_ERR(filename))",
+            "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n",
+            i,
+        )
+    else:
+        s = insert_block_after_line(
+            s,
+            "int retval;",
+            "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n",
+            i,
+        )
+    print("[patch] fs/exec.c: __do_execve_file -> ksu_handle_execveat")
 
 if "ksu_handle_post_execveat(&fd" not in s:
-    i = idx(s, "out_ret:")
-    j = idx(s, "putname(filename);", i)
-    s = before(
-        s,
-        j,
-        "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n\n",
-    )
+    i = idx(s, EXEC_HDR)
+    # out_ret: 是行首标签；用 "out_ret:\n" 精确定位，避开 goto out_ret;
+    j = idx(s, "out_ret:\n", i) + len("out_ret:\n")
+    s = s[:j] + "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n" + s[j:]
     print("[patch] fs/exec.c: out_ret -> ksu_handle_post_execveat")
 
 write(p, s)
@@ -142,7 +159,7 @@ p = os.path.join(ROOT, "fs/open.c")
 s = read(p)
 
 EXTERN_FACCESSAT = (
-    "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
     "__attribute__((hot))\n"
     "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
     "\t\t\t\tint *mode, int *flags);\n"
@@ -150,17 +167,17 @@ EXTERN_FACCESSAT = (
 )
 
 if "ksu_handle_faccessat" not in s:
-    s = before(s, idx(s, "SYSCALL_DEFINE3(faccessat,"), EXTERN_FACCESSAT)
+    s = insert_block_before_line(s, "SYSCALL_DEFINE3(faccessat,", EXTERN_FACCESSAT)
     print("[patch] fs/open.c: extern 声明已插入")
 
 if "ksu_handle_faccessat(&dfd" not in s:
     i = idx(s, "SYSCALL_DEFINE3(faccessat,")
-    anchor = "unsigned int lookup_flags = LOOKUP_FOLLOW;"
-    j = idx(s, anchor, i) + len(anchor)
-    s = after(
+    # 本版本 SYSCALL_DEFINE3(faccessat) 只有一行 return do_faccessat(...)，在它之前插入
+    s = insert_block_before_line(
         s,
-        j,
-        "\n\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif",
+        "return do_faccessat(dfd, filename, mode);",
+        "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n",
+        i,
     )
     print("[patch] fs/open.c: faccessat -> ksu_handle_faccessat")
 
@@ -173,22 +190,29 @@ p = os.path.join(ROOT, "kernel/reboot.c")
 s = read(p)
 
 EXTERN_REBOOT = (
-    "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
     "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
     "#endif\n\n"
 )
 
 if "ksu_handle_sys_reboot" not in s:
-    s = before(s, idx(s, "SYSCALL_DEFINE4(reboot,"), EXTERN_REBOOT)
+    s = insert_block_before_line(s, "SYSCALL_DEFINE4(reboot,", EXTERN_REBOOT)
     print("[patch] kernel/reboot.c: extern 声明已插入")
 
 if "ksu_handle_sys_reboot(magic1" not in s:
     i = idx(s, "SYSCALL_DEFINE4(reboot,")
-    j = idx(s, "int ret = 0;", i) + len("int ret = 0;")
-    s = after(
+    anchor = None
+    for a in ("int ret = 0;", "int ret;"):
+        if s.find(a, i) >= 0:
+            anchor = a
+            break
+    if anchor is None:
+        raise SystemExit("[patch] kernel/reboot.c: 找不到 reboot 内插入点")
+    s = insert_block_after_line(
         s,
-        j,
-        "\n\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif",
+        anchor,
+        "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n",
+        i,
     )
     print("[patch] kernel/reboot.c: reboot -> ksu_handle_sys_reboot")
 
@@ -215,4 +239,4 @@ if missing:
     print("[patch] 缺失符号: " + ", ".join(missing))
     sys.exit(1)
 
-print("[patch] 全部 manual hook 检查符号已就位 ✔")
+print("[patch] 全部 manual hook 检查符号已就位 OK")
