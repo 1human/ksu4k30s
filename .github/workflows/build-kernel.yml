@@ -79,11 +79,22 @@ jobs:
           fi
           echo "Clang 下载地址: $URL"
           [ -n "$URL" ] || { echo "找不到可用的 ZyC-Clang 下载地址"; exit 1; }
-          mkdir -p "$HOME/zyc-clang"
+          rm -rf "$HOME/zyc-clang"; mkdir -p "$HOME/zyc-clang"
           curl -L --retry 3 -o /tmp/clang.tar.gz "$URL"
-          tar -zxf /tmp/clang.tar.gz -C "$HOME/zyc-clang" --strip-components=1
-          "$HOME/zyc-clang/bin/clang" --version
-          echo "$HOME/zyc-clang/bin" >> "$GITHUB_PATH"
+          tar -zxf /tmp/clang.tar.gz -C "$HOME/zyc-clang"
+          echo "---- 解压后上层结构 ----"
+          ls -la "$HOME/zyc-clang"
+          # 不依赖固定的压缩包层级，自动定位 bin/clang
+          CLANG_BIN="$(find "$HOME/zyc-clang" -maxdepth 4 -type f -path '*/bin/clang' | head -n1)"
+          if [ -z "$CLANG_BIN" ]; then
+            echo "未找到 bin/clang，列出目录树用于排查："
+            find "$HOME/zyc-clang" -maxdepth 3 | head -60
+            exit 1
+          fi
+          chmod +x "$CLANG_BIN" || true
+          echo "clang 可执行文件: $CLANG_BIN"
+          "$CLANG_BIN" --version
+          echo "$(dirname "$CLANG_BIN")" >> "$GITHUB_PATH"
 
       - name: 拉取 LineageOS 官方内核源码
         run: |
